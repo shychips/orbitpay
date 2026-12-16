@@ -16,7 +16,7 @@ Plain x402 pays upfront: an agent hits a paid API, pays, and hopes the service d
 - **Real x402-style flow:** included demo runs an HTTP server that returns `402` with terms+`job_hash`; an agent pays via OrbitPay under policy, delivers, and retries to get the resource (verified on-chain).
 - **Any SEP-41 token:** works with any Stellar token contract (USDC, stablecoins, native XLM wrapper, etc.).
 
-## Status (honest)
+## Status
 - [x] Soroban contract implemented (`contracts/orbitpay/src/lib.rs`)
 - [x] Unit tests passing (7/7): deliver+release, agent policy cap/max/expiry/allowlist, anti-ghosting claim + reputation, refund-after-deadline + reputation, arbiter resolve, double-release guard
 - [x] Deployed + executed on Stellar testnet (v3: deposit, policy, agent spend, delivery proof, release, reputation read) — tx hashes below
@@ -102,7 +102,7 @@ Agent -> GET /resource -> 402 {amount, token, job_hash, contract}
   [contract tracks provider reputation: settled/claimed/refunded/volume]
 ```
 
-## Security / honesty notes
+## Security
 - Funds are held by the contract; release/refund/resolve are mutually exclusive and single-use (status guards).
 - Agent spend is constrained on-chain by policy (cap, per-intent max, expiry, optional provider allowlist).
 - Deadlines use ledger sequence numbers; claim requires passing the review window.
