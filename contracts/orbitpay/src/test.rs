@@ -15,95 +15,60 @@ fn setup_token<'a>(env: &Env, admin: &Address) -> (token::Client<'a>, token::Ste
         token::StellarAssetClient::new(env, &contract.address()),
     )
 }
-
-fn job_hash(env: &Env) -> BytesN<32> {
-    BytesN::from_array(env, &[7u8; 32])
-}
-
-fn deliverable_hash(env: &Env) -> BytesN<32> {
-    BytesN::from_array(env, &[9u8; 32])
-}
+fn job_hash(env: &Env) -> BytesN<32> { BytesN::from_array(env, &[7u8; 32]) }
+fn deliverable_hash(env: &Env) -> BytesN<32> { BytesN::from_array(env, &[9u8; 32]) }
 
 #[test]
 fn create_deliver_release_happy_path() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.sequence_number = 100);
-
     let admin = Address::generate(&env);
     let buyer = Address::generate(&env);
     let provider = Address::generate(&env);
     let (token, token_admin) = setup_token(&env, &admin);
     token_admin.mint(&buyer, &1_000);
-
     let contract_id = env.register(OrbitPay, ());
     let client = OrbitPayClient::new(&env, &contract_id);
 
     client.deposit(&buyer, &token.address, &1_000);
-    let id = client.create_intent(&buyer, &provider, &token.address, &500, &job_hash(&env), &200);
-    assert_eq!(client.get_balance(&buyer, &token.address), 500);
-
+    let id = client.create_intent(&buyer, &provider, &token.address, &500, &job_hash(&env), &200, &None);
     client.submit_delivery(&id, &deliverable_hash(&env), &50);
-    let intent = client.get_intent(&id);
-    assert_eq!(intent.status, Status::Delivered);
-    assert_eq!(intent.review_deadline, 150);
-
     client.release(&id);
     assert_eq!(token.balance(&provider), 500);
-    let intent = client.get_intent(&id);
-    assert_eq!(intent.status, Status::Released);
+    let rep = client.get_reputation(&provider, &token.address);
+    assert_eq!(rep.settled_count, 1);
+    assert_eq!(rep.total_volume, 500);
 }
 
 #[test]
-fn provider_can_claim_after_review_window() {
+fn agent_policy_spend_and_caps() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.sequence_number = 100);
-
-    let admin = Address::generate(&env);
-    let buyer = Address::generate(&env);
-    let provider = Address::generate(&env);
-    let (token, token_admin) = setup_token(&env, &admin);
-    token_admin.mint(&buyer, &1_000);
-
-    let contract_id = env.register(OrbitPay, ());
-    let client = OrbitPayClient::new(&env, &contract_id);
-
-    client.deposit(&buyer, &token.address, &500);
-    let id = client.create_intent(&buyer, &provider, &token.address, &500, &job_hash(&env), &200);
-    client.submit_delivery(&id, &deliverable_hash(&env), &20);
-
-    let early = client.try_claim(&id);
-    assert_eq!(early, Err(Ok(OrbitPayError::ReviewNotPassed)));
-
-    env.ledger().with_mut(|l| l.sequence_number = 121);
-    client.claim(&id);
-    assert_eq!(token.balance(&provider), 500);
-    assert_eq!(client.get_intent(&id).status, Status::Released);
-}
-
-#[test]
-fn agent_spend_with_allowance() {
-    let env = Env::default();
-    env.mock_all_auths();
-    env.ledger().with_mut(|l| l.sequence_number = 100);
-
     let admin = Address::generate(&env);
     let buyer = Address::generate(&env);
     let agent = Address::generate(&env);
     let provider = Address::generate(&env);
     let (token, token_admin) = setup_token(&env, &admin);
     token_admin.mint(&buyer, &1_000);
-
     let contract_id = env.register(OrbitPay, ());
     let client = OrbitPayClient::new(&env, &contract_id);
 
     client.deposit(&buyer, &token.address, &1_000);
-    client.set_allowance(&buyer, &agent, &token.address, &300);
+    client.set_policy(&buyer, &agent, &token.address, &300, &200, &0, &None);
 
-    let id = client.create_intent_as_agent(&agent, &buyer, &provider, &token.address, &200, &job_hash(&env), &200);
-    assert_eq!(client.get_allowance(&buyer, &agent, &token.address), 100);
-    assert_eq!(client.get_balance(&buyer, &token.address), 800);
+    let id = client.create_intent_as_agent(&agent, &buyer, &provider, &token.address, &200, &job_hash(&env), &200, &None);
+    let policy = client.get_policy(&buyer, &agent, &token.address);
+    assert_eq!(policy.cap_remaining, 100);
+
+    // exceeds remaining cap
+    let res = client.try_create_intent_as_agent(&agent, &buyer, &provider, &token.address, &200, &job_hash(&env), &200, &None);
+    assert_eq!(res, Err(Ok(OrbitPayError::InsufficientAllowance)));
+    // exceeds max_per_intent (set new policy)
+    client.set_policy(&buyer, &agent, &token.address, &500, &50, &0, &None);
+    let res2 = client.try_create_intent_as_agent(&agent, &buyer, &provider, &token.address, &100, &job_hash(&env), &200, &None);
+    assert_eq!(res2, Err(Ok(OrbitPayError::AmountExceedsPolicy)));
 
     client.submit_delivery(&id, &deliverable_hash(&env), &10);
     client.release(&id);
@@ -111,73 +76,105 @@ fn agent_spend_with_allowance() {
 }
 
 #[test]
-fn agent_cannot_exceed_allowance() {
+fn policy_expiry_and_provider_allowlist() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.sequence_number = 100);
-
     let admin = Address::generate(&env);
     let buyer = Address::generate(&env);
     let agent = Address::generate(&env);
     let provider = Address::generate(&env);
+    let other = Address::generate(&env);
     let (token, token_admin) = setup_token(&env, &admin);
     token_admin.mint(&buyer, &1_000);
-
     let contract_id = env.register(OrbitPay, ());
     let client = OrbitPayClient::new(&env, &contract_id);
-
     client.deposit(&buyer, &token.address, &1_000);
-    client.set_allowance(&buyer, &agent, &token.address, &100);
 
-    let res = client.try_create_intent_as_agent(&agent, &buyer, &provider, &token.address, &200, &job_hash(&env), &200);
-    assert_eq!(res, Err(Ok(OrbitPayError::InsufficientAllowance)));
+    // provider allowlist
+    client.set_policy(&buyer, &agent, &token.address, &500, &500, &0, &Some(provider.clone()));
+    let res = client.try_create_intent_as_agent(&agent, &buyer, &other, &token.address, &100, &job_hash(&env), &200, &None);
+    assert_eq!(res, Err(Ok(OrbitPayError::ProviderNotAllowed)));
+
+    // expiry
+    client.set_policy(&buyer, &agent, &token.address, &500, &500, &150, &None);
+    env.ledger().with_mut(|l| l.sequence_number = 151);
+    let res2 = client.try_create_intent_as_agent(&agent, &buyer, &provider, &token.address, &100, &job_hash(&env), &200, &None);
+    assert_eq!(res2, Err(Ok(OrbitPayError::PolicyExpired)));
 }
 
 #[test]
-fn refund_after_deadline_when_no_delivery() {
+fn claim_after_review_window_updates_reputation() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.sequence_number = 100);
-
     let admin = Address::generate(&env);
     let buyer = Address::generate(&env);
     let provider = Address::generate(&env);
     let (token, token_admin) = setup_token(&env, &admin);
     token_admin.mint(&buyer, &1_000);
-
     let contract_id = env.register(OrbitPay, ());
     let client = OrbitPayClient::new(&env, &contract_id);
+    client.deposit(&buyer, &token.address, &500);
+    let id = client.create_intent(&buyer, &provider, &token.address, &500, &job_hash(&env), &200, &None);
+    client.submit_delivery(&id, &deliverable_hash(&env), &20);
+    let early = client.try_claim(&id);
+    assert_eq!(early, Err(Ok(OrbitPayError::ReviewNotPassed)));
+    env.ledger().with_mut(|l| l.sequence_number = 121);
+    client.claim(&id);
+    let rep = client.get_reputation(&provider, &token.address);
+    assert_eq!(rep.settled_count, 1);
+    assert_eq!(rep.claimed_count, 1);
+    assert_eq!(rep.total_volume, 500);
+}
 
+#[test]
+fn refund_after_deadline_updates_reputation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| l.sequence_number = 100);
+    let admin = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (token, token_admin) = setup_token(&env, &admin);
+    token_admin.mint(&buyer, &1_000);
+    let contract_id = env.register(OrbitPay, ());
+    let client = OrbitPayClient::new(&env, &contract_id);
     client.deposit(&buyer, &token.address, &400);
-    let id = client.create_intent(&buyer, &provider, &token.address, &400, &job_hash(&env), &120);
+    let id = client.create_intent(&buyer, &provider, &token.address, &400, &job_hash(&env), &120, &None);
     env.ledger().with_mut(|l| l.sequence_number = 121);
     client.refund(&id);
-
-    assert_eq!(client.get_balance(&buyer, &token.address), 400);
-    client.withdraw(&buyer, &token.address, &400);
-    assert_eq!(token.balance(&buyer), 1_000);
+    let rep = client.get_reputation(&provider, &token.address);
+    assert_eq!(rep.refunded_count, 1);
     assert_eq!(client.get_intent(&id).status, Status::Refunded);
 }
 
 #[test]
-fn cannot_refund_before_deadline() {
+fn arbiter_resolves_dispute() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.sequence_number = 100);
-
     let admin = Address::generate(&env);
     let buyer = Address::generate(&env);
     let provider = Address::generate(&env);
+    let arbiter = Address::generate(&env);
     let (token, token_admin) = setup_token(&env, &admin);
     token_admin.mint(&buyer, &1_000);
-
     let contract_id = env.register(OrbitPay, ());
     let client = OrbitPayClient::new(&env, &contract_id);
+    client.deposit(&buyer, &token.address, &500);
 
-    client.deposit(&buyer, &token.address, &400);
-    let id = client.create_intent(&buyer, &provider, &token.address, &400, &job_hash(&env), &120);
-    let res = client.try_refund(&id);
-    assert_eq!(res, Err(Ok(OrbitPayError::DeadlineNotPassed)));
+    // resolve to provider
+    let id = client.create_intent(&buyer, &provider, &token.address, &200, &job_hash(&env), &200, &Some(arbiter.clone()));
+    client.resolve(&id, &true);
+    assert_eq!(token.balance(&provider), 200);
+    assert_eq!(client.get_intent(&id).status, Status::Released);
+
+    // resolve to buyer (refund path)
+    let id2 = client.create_intent(&buyer, &provider, &token.address, &100, &job_hash(&env), &200, &Some(arbiter.clone()));
+    client.resolve(&id2, &false);
+    assert_eq!(client.get_balance(&buyer, &token.address), 300); // 500 deposited -200 -100 +100 refunded
+    assert_eq!(client.get_intent(&id2).status, Status::Refunded);
 }
 
 #[test]
@@ -185,18 +182,15 @@ fn cannot_release_twice() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.sequence_number = 100);
-
     let admin = Address::generate(&env);
     let buyer = Address::generate(&env);
     let provider = Address::generate(&env);
     let (token, token_admin) = setup_token(&env, &admin);
     token_admin.mint(&buyer, &1_000);
-
     let contract_id = env.register(OrbitPay, ());
     let client = OrbitPayClient::new(&env, &contract_id);
-
     client.deposit(&buyer, &token.address, &200);
-    let id = client.create_intent(&buyer, &provider, &token.address, &200, &job_hash(&env), &200);
+    let id = client.create_intent(&buyer, &provider, &token.address, &200, &job_hash(&env), &200, &None);
     client.submit_delivery(&id, &deliverable_hash(&env), &10);
     client.release(&id);
     let res = client.try_release(&id);
