@@ -1,6 +1,6 @@
 ﻿#![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token, Address, BytesN, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
 };
 
 #[contracterror]
@@ -50,6 +50,85 @@ enum DataKey {
     Allowance(Address, Address, Address), // (buyer, agent, token)
 }
 
+#[contractevent(topics = ["orbitpay", "deposit"])]
+pub struct DepositEvent {
+    #[topic]
+    pub buyer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["orbitpay", "withdraw"])]
+pub struct WithdrawEvent {
+    #[topic]
+    pub buyer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["orbitpay", "allowance"])]
+pub struct AllowanceEvent {
+    #[topic]
+    pub buyer: Address,
+    #[topic]
+    pub agent: Address,
+    pub token: Address,
+    pub cap: i128,
+}
+
+#[contractevent(topics = ["orbitpay", "created"])]
+pub struct CreatedEvent {
+    #[topic]
+    pub id: u64,
+    pub buyer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["orbitpay", "agent_spend"])]
+pub struct AgentSpendEvent {
+    #[topic]
+    pub id: u64,
+    #[topic]
+    pub agent: Address,
+    pub buyer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["orbitpay", "delivered"])]
+pub struct DeliveredEvent {
+    #[topic]
+    pub id: u64,
+    #[topic]
+    pub provider: Address,
+    pub deliverable_hash: BytesN<32>,
+}
+
+#[contractevent(topics = ["orbitpay", "released"])]
+pub struct ReleasedEvent {
+    #[topic]
+    pub id: u64,
+    pub buyer: Address,
+    pub provider: Address,
+}
+
+#[contractevent(topics = ["orbitpay", "claimed"])]
+pub struct ClaimedEvent {
+    #[topic]
+    pub id: u64,
+    pub provider: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["orbitpay", "refunded"])]
+pub struct RefundedEvent {
+    #[topic]
+    pub id: u64,
+    pub buyer: Address,
+    pub amount: i128,
+}
+
 #[contract]
 pub struct OrbitPay;
 
@@ -63,7 +142,7 @@ impl OrbitPay {
         client.transfer(&buyer, &env.current_contract_address(), &amount);
         let bal = get_balance_internal(&env, &buyer, &token);
         set_balance(&env, &buyer, &token, bal + amount);
-        env.events().publish(("orbitpay", "deposit"), (buyer, token, amount));
+        DepositEvent { buyer, token, amount }.publish(&env);
         Ok(())
     }
 
@@ -78,7 +157,7 @@ impl OrbitPay {
         set_balance(&env, &buyer, &token, bal - amount);
         let client = token::Client::new(&env, &token);
         client.transfer(&env.current_contract_address(), &buyer, &amount);
-        env.events().publish(("orbitpay", "withdraw"), (buyer, token, amount));
+        WithdrawEvent { buyer, token, amount }.publish(&env);
         Ok(())
     }
 
@@ -98,7 +177,7 @@ impl OrbitPay {
         env.storage()
             .persistent()
             .set(&DataKey::Allowance(buyer.clone(), agent.clone(), token.clone()), &cap);
-        env.events().publish(("orbitpay", "allowance"), (buyer, agent, token, cap));
+        AllowanceEvent { buyer, agent, token, cap }.publish(&env);
         Ok(())
     }
 
@@ -139,7 +218,7 @@ impl OrbitPay {
             &(allowance - amount),
         );
         let id = create_intent_internal(&env, buyer.clone(), provider, token.clone(), amount, job_hash, deadline_ledger)?;
-        env.events().publish(("orbitpay", "agent_spend"), (id, agent, buyer, token, amount));
+        AgentSpendEvent { id, agent, buyer, token, amount }.publish(&env);
         Ok(id)
     }
 
@@ -164,7 +243,7 @@ impl OrbitPay {
         intent.review_deadline = env.ledger().sequence() + review_window_ledgers;
         intent.status = Status::Delivered;
         env.storage().persistent().set(&DataKey::Intent(id), &intent);
-        env.events().publish(("orbitpay", "delivered"), (id, intent.provider.clone(), deliverable_hash));
+        DeliveredEvent { id, provider: intent.provider.clone(), deliverable_hash }.publish(&env);
         Ok(())
     }
 
@@ -176,7 +255,7 @@ impl OrbitPay {
         }
         intent.buyer.require_auth();
         pay_provider(&env, &mut intent, id)?;
-        env.events().publish(("orbitpay", "released"), (id, intent.buyer.clone(), intent.provider.clone()));
+        ReleasedEvent { id, buyer: intent.buyer.clone(), provider: intent.provider.clone() }.publish(&env);
         Ok(())
     }
 
@@ -191,7 +270,7 @@ impl OrbitPay {
         }
         intent.provider.require_auth();
         pay_provider(&env, &mut intent, id)?;
-        env.events().publish(("orbitpay", "claimed"), (id, intent.provider.clone(), intent.amount));
+        ClaimedEvent { id, provider: intent.provider.clone(), amount: intent.amount }.publish(&env);
         Ok(())
     }
 
@@ -210,7 +289,7 @@ impl OrbitPay {
         env.storage().persistent().set(&DataKey::Intent(id), &intent);
         let bal = get_balance_internal(&env, &intent.buyer, &intent.token);
         set_balance(&env, &intent.buyer, &intent.token, bal + intent.amount);
-        env.events().publish(("orbitpay", "refunded"), (id, intent.buyer.clone(), intent.amount));
+        RefundedEvent { id, buyer: intent.buyer.clone(), amount: intent.amount }.publish(&env);
         Ok(())
     }
 
@@ -269,7 +348,7 @@ fn create_intent_internal(
         status: Status::Open,
     };
     env.storage().persistent().set(&DataKey::Intent(id), &intent);
-    env.events().publish(("orbitpay", "created"), (id, buyer, token, amount));
+    CreatedEvent { id, buyer, token, amount }.publish(env);
     Ok(id)
 }
 

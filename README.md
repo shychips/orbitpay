@@ -4,11 +4,14 @@
 
 OrbitPay lets a buyer (human or AI agent) lock funds for a specific job/request, lets the provider submit delivery proof and get paid, and guarantees a refund after a deadline. It is built for pay-per-request / x402-style agent flows where autonomous clients need a safe, verifiable way to pay.
 
+## Why (agent payments / x402 gap)
+Plain x402 pays upfront: an agent hits a paid API, pays, and hopes the service delivers. OrbitPay adds the missing safety layer: the agent locks funds on-chain against a `job_hash` (the exact request), the provider delivers proof, and funds settle or auto-refund by rule — no trust, no custody.
+
 ## What makes it different
-- **Job-bound intents:** each payment is bound to a `job_hash` (e.g. SHA-256 of the request payload) so agents can reconcile an on-chain receipt to the exact deliverable.
-- **Delivery proof + anti-ghosting:** provider submits a `deliverable_hash` on-chain (`submit_delivery`); buyer can `release`, or the provider can `claim` after the review window if the buyer goes silent.
-- **Delegated agent budget caps:** a buyer deposits funds and sets a per-agent allowance (`set_allowance`); the agent then creates intents via `create_intent_as_agent` and can only spend up to that cap, without per-intent buyer auth.
-- **x402-friendly:** the included demo shows a 402 Payment Required flow where an agent evaluates terms, checks its cap, and locks funds on-chain for the quoted `job_hash`.
+- **Job-bound intents:** each payment is bound to a `job_hash` (e.g. SHA-256 of the request) so payment reconciles to the exact deliverable.
+- **Delivery proof + anti-ghosting:** provider submits a `deliverable_hash` (`submit_delivery`); buyer can `release`, or the provider can `claim` after the review window if the buyer goes silent.
+- **Delegated agent budget caps:** buyer deposits funds and sets a per-agent allowance (`set_allowance`); the agent creates intents via `create_intent_as_agent` and can only spend up to that cap, without per-intent buyer auth.
+- **Real x402-style flow:** included demo runs an HTTP server that returns `402` with terms+`job_hash`; an agent locks funds on OrbitPay, delivers, and retries to get the resource (verified on-chain).
 - **Any SEP-41 token:** works with any Stellar token contract (USDC, stablecoins, native XLM wrapper, etc.).
 
 ## Status (honest)
@@ -16,7 +19,8 @@ OrbitPay lets a buyer (human or AI agent) lock funds for a specific job/request,
 - [x] Unit tests passing (7/7): deliver+release, agent allowance spend/cap, anti-ghosting claim after review window, refund-after-deadline, double-release guard, early-refund guard
 - [x] Deployed + executed on Stellar testnet (v2: deposit, delegated agent spend, delivery proof, release) — tx hashes below
 - [x] Local x402-style demo: `node demo/x402-demo.mjs`
-- [ ] Full HTTP 402 middleware/server (out of scope for this hackathon slice; demo simulates the flow)
+- [x] Real HTTP 402 -> on-chain pay -> retry demo: `node demo/x402-live.mjs` (testnet)
+- [ ] Full production x402 middleware (out of scope for this hackathon slice)
 
 ## Contract API
 | Function | Auth | Purpose |
@@ -42,13 +46,20 @@ Prereqs: Rust toolchain + `wasm32v1-none` target, Stellar CLI, Node.js.
 # from repo root
 $env:Path = "$env:USERPROFILE\.cargo\bin;" + $env:Path
 cargo test -p orbitpay          # contract unit tests
-node demo/x402-demo.mjs         # x402-style agent payment flow demo
+node demo/x402-demo.mjs         # x402-style flow (local, runs real tests)
 ```
 
 Build the wasm:
 ```powershell
 stellar contract build
 # output: target/wasm32v1-none/release/orbitpay.wasm
+```
+
+## Real x402 HTTP demo (Stellar testnet)
+Runs a local server that returns `402 Payment Required` with OrbitPay terms; the agent pays on-chain (delegated cap), provider delivers, buyer releases, agent retries and receives the resource. Requires funded testnet identities (`demo-buyer`, `demo-agent`, `demo-provider`).
+
+```powershell
+node demo/x402-live.mjs
 ```
 
 ## Deploy & demo (Stellar testnet)
@@ -76,12 +87,13 @@ Demo accounts (testnet): buyer `GA5QUYVSWB26FRVP57VSMDOD377OT2LJRNV227JYXKCGAGQX
 
 ## Architecture
 ```text
-Buyer --deposit--> [OrbitPay contract] <--holds token-->
-  |  set_allowance(agent, cap)
-  Agent --create_intent_as_agent(job_hash, amount, deadline)--> locks from buyer balance (cap debited)
-  Provider --submit_delivery(deliverable_hash, review_window)--> anchors proof
-  Buyer --release(id)--> pays provider     OR   Provider --claim(id) after window--> anti-ghosting payout
-  Buyer --refund(id) after deadline (no delivery)--> reclaims to balance --> withdraw
+Agent -> GET /resource -> 402 {amount, token, job_hash, contract}
+  Buyer --deposit/set_allowance--> [OrbitPay escrow]
+  Agent --create_intent_as_agent(job_hash)--> locks funds (cap debited)
+  Provider --submit_delivery(deliverable_hash)--> anchors proof
+  Buyer --release--> pays provider   OR   Provider --claim after window--> anti-ghosting
+  Agent -> GET /resource + X-Payment-Intent -> 200 (server verifies on-chain)
+  (no delivery by deadline) Buyer --refund--> reclaim
 ```
 
 ## Security / honesty notes

@@ -1,0 +1,19 @@
+﻿name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+      - name: Test contract
+        run: cargo test -p orbitpay
+      - name: Build wasm
+        run: |
+          cargo install --locked stellar-cli --version 28.1.0 || true
+          ~/.cargo/bin/stellar contract build || stellar contract build
