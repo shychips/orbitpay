@@ -2,18 +2,21 @@
 
 **Stellar Hacks: Full Orbit (2026) submission** — an on-chain escrow for agent-to-service payments on Stellar (Soroban).
 
-OrbitPay lets a buyer (human or AI agent) lock funds for a specific job/request, lets the provider settle on delivery, and guarantees a refund after a deadline. It is designed for pay-per-request / x402-style agent flows where autonomous clients need a safe, verifiable way to pay.
+OrbitPay lets a buyer (human or AI agent) lock funds for a specific job/request, lets the provider submit delivery proof and get paid, and guarantees a refund after a deadline. It is built for pay-per-request / x402-style agent flows where autonomous clients need a safe, verifiable way to pay.
 
 ## What makes it different
 - **Job-bound intents:** each payment is bound to a `job_hash` (e.g. SHA-256 of the request payload) so agents can reconcile an on-chain receipt to the exact deliverable.
-- **Safe agent flow:** `deposit -> create intent (locks funds) -> settle OR refund-after-deadline`. No funds move without an explicit state transition.
-- **Delegated agent budget caps (edge):** a buyer can deposit funds and set a per-agent allowance (`set_allowance`); the agent then creates intents via `create_intent_as_agent` and can only spend up to that cap, without per-intent buyer auth. This maps to 2026 smart-account/agent delegation patterns.
-- **Any SEP-41 token:** works with any Stellar token contract (USDC, stablecoins, etc.).
+- **Delivery proof + anti-ghosting:** provider submits a `deliverable_hash` on-chain (`submit_delivery`); buyer can `release`, or the provider can `claim` after the review window if the buyer goes silent.
+- **Delegated agent budget caps:** a buyer deposits funds and sets a per-agent allowance (`set_allowance`); the agent then creates intents via `create_intent_as_agent` and can only spend up to that cap, without per-intent buyer auth.
+- **x402-friendly:** the included demo shows a 402 Payment Required flow where an agent evaluates terms, checks its cap, and locks funds on-chain for the quoted `job_hash`.
+- **Any SEP-41 token:** works with any Stellar token contract (USDC, stablecoins, native XLM wrapper, etc.).
 
-## Status
+## Status (honest)
 - [x] Soroban contract implemented (`contracts/orbitpay/src/lib.rs`)
-- [x] Unit tests passing (6/6): happy path, agent allowance spend, allowance cap, refund-after-deadline, double-settle guard, early-refund guard
-- [ ] Testnet deployment + demo tx hashes (fill in below when deployed)
+- [x] Unit tests passing (7/7): deliver+release, agent allowance spend/cap, anti-ghosting claim after review window, refund-after-deadline, double-release guard, early-refund guard
+- [x] Deployed + executed on Stellar testnet (v2: deposit, delegated agent spend, delivery proof, release) — tx hashes below
+- [x] Local x402-style demo: `node demo/x402-demo.mjs`
+- [ ] Full HTTP 402 middleware/server (out of scope for this hackathon slice; demo simulates the flow)
 
 ## Contract API
 | Function | Auth | Purpose |
@@ -23,20 +26,23 @@ OrbitPay lets a buyer (human or AI agent) lock funds for a specific job/request,
 | `set_allowance(buyer, agent, token, cap)` | buyer | Delegate a spending cap to an agent |
 | `create_intent(buyer, provider, token, amount, job_hash, deadline_ledger)` | buyer | Lock funds for a job |
 | `create_intent_as_agent(agent, buyer, provider, token, amount, job_hash, deadline_ledger)` | agent | Lock funds using delegated cap |
-| `settle(id)` | provider | Provider claims locked funds (before deadline) |
-| `refund(id)` | buyer | Buyer reclaims funds (after deadline) |
+| `submit_delivery(id, deliverable_hash, review_window_ledgers)` | provider | Anchor delivery proof, start review window |
+| `release(id)` | buyer | Buyer releases delivered funds to provider |
+| `claim(id)` | provider | Provider claims after review window (anti-ghosting) |
+| `refund(id)` | buyer | Buyer reclaims funds after deadline (no delivery) |
 | `get_intent/get_balance/get_allowance` | - | Read state |
 
-Errors: `NotFound, NotOpen, DeadlineNotPassed, DeadlinePassed, InvalidAmount, InsufficientBalance, InsufficientAllowance`.
+Errors: `NotFound, NotOpen, NotDelivered, DeadlineNotPassed, DeadlinePassed, InvalidAmount, InsufficientBalance, InsufficientAllowance, ReviewNotPassed`.
 
 ## How to run (local)
 
-Prereqs: Rust toolchain + `wasm32v1-none` target, Stellar CLI.
+Prereqs: Rust toolchain + `wasm32v1-none` target, Stellar CLI, Node.js.
 
 ```powershell
 # from repo root
-$env:Path = "C:\Users\<you>\.cargo\bin;" + $env:Path
-cargo test -p orbitpay
+$env:Path = "$env:USERPROFILE\.cargo\bin;" + $env:Path
+cargo test -p orbitpay          # contract unit tests
+node demo/x402-demo.mjs         # x402-style agent payment flow demo
 ```
 
 Build the wasm:
@@ -48,37 +54,40 @@ stellar contract build
 ## Deploy & demo (Stellar testnet)
 
 ```powershell
-# identity
 stellar keys generate demo-buyer --network testnet --fund
 stellar keys generate demo-provider --network testnet --fund
 stellar keys generate demo-agent --network testnet --fund
 
-# deploy
 stellar contract deploy --wasm target/wasm32v1-none/release/orbitpay.wasm --source demo-buyer --network testnet
-
-# (then invoke deposit / set_allowance / create_intent_as_agent / settle using `stellar contract invoke ...`)
+# then invoke (see txs below for a real run)
 ```
 
-### Deployed (testnet)
-- Contract ID: `TODO`
-- Deploy tx: `TODO`
-- create_intent tx: `TODO`
-- settle tx: `TODO`
-- refund tx: `TODO`
+### Deployed (testnet) — verified (v2)
+- Contract ID: `CAK2YB5Q6UNW25HVU7I2NOBSW5UMHFUI6IDOAIY5UKAZFPDVFXMSV6KS`
+- Deploy tx: https://stellar.expert/explorer/testnet/tx/d0c205a836ac63a6e3181c8adc02b778778d687e9e8e1eb4d87331d95048b90a
+- deposit tx (buyer): https://stellar.expert/explorer/testnet/tx/da88251619d5b5288234bd999b2f1b23de06fdf825a859512ba90671bbdf89fd
+- set_allowance tx (buyer delegates agent cap): https://stellar.expert/explorer/testnet/tx/4ebdf3f174c6f149fd00ba9518f166fc03353e3d2ec9038b8c57047660d3baf5
+- create_intent_as_agent tx (agent spends cap, job-bound): https://stellar.expert/explorer/testnet/tx/a44cb9b00de5bbfa40c19198537a0a1e5582273f0faebcdb29451d20d30c8308
+- submit_delivery tx (provider anchors deliverable hash): https://stellar.expert/explorer/testnet/tx/313fac793be6623a97e006c52074a758f01ae78a43f5c740a3fd7352ecb8e213
+- release tx (buyer releases to provider): https://stellar.expert/explorer/testnet/tx/a4dd3dd734a9ca806a67838b88fb2f28ef9361cb576dbf14835905f68c0a155e
+- Token used (native XLM SAC): `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+
+Demo accounts (testnet): buyer `GA5QUYVSWB26FRVP57VSMDOD377OT2LJRNV227JYXKCGAGQXRJ7JAH4V`, agent `GCBRXOU3DVU27HF7X3JHJHX3UJ5F2WXGXI3KM2I4RLAAZDICJCS3YGC6`, provider `GDXKFQ4DY6TN62IF75OCCMJJPRXB3REX3S555L3X72X2I2LB2XGH37ZJ`.
 
 ## Architecture
 ```text
 Buyer --deposit--> [OrbitPay contract] <--holds token-->
   |  set_allowance(agent, cap)
   Agent --create_intent_as_agent(job_hash, amount, deadline)--> locks from buyer balance (cap debited)
-  Provider --settle(id)--> receives tokens (before deadline)
-  Buyer --refund(id)--> reclaims to balance (after deadline) --> withdraw
+  Provider --submit_delivery(deliverable_hash, review_window)--> anchors proof
+  Buyer --release(id)--> pays provider     OR   Provider --claim(id) after window--> anti-ghosting payout
+  Buyer --refund(id) after deadline (no delivery)--> reclaims to balance --> withdraw
 ```
 
-## Security
-- Funds are held by the contract; settlement/refund are mutually exclusive and single-use (`NotOpen` guard).
-- Deadlines use ledger sequence numbers.
-- `job_hash` is an off-chain agreement anchor (not verified on-chain) — the contract enforces payment safety, not deliverable correctness.
+## Security / honesty notes
+- Funds are held by the contract; release/refund are mutually exclusive and single-use (status guards).
+- Deadlines use ledger sequence numbers; claim requires passing the review window.
+- `job_hash` / `deliverable_hash` are off-chain agreement anchors (not content-verified on-chain) — the contract enforces payment safety, not deliverable correctness.
 - No secrets committed. Uses Soroban SDK `token` interface (SEP-41 compatible).
 
 ## License

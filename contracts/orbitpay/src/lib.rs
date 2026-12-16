@@ -9,18 +9,21 @@ use soroban_sdk::{
 pub enum OrbitPayError {
     NotFound = 1,
     NotOpen = 2,
-    DeadlineNotPassed = 3,
-    DeadlinePassed = 4,
-    InvalidAmount = 5,
-    InsufficientBalance = 6,
-    InsufficientAllowance = 7,
+    NotDelivered = 3,
+    DeadlineNotPassed = 4,
+    DeadlinePassed = 5,
+    InvalidAmount = 6,
+    InsufficientBalance = 7,
+    InsufficientAllowance = 8,
+    ReviewNotPassed = 9,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
     Open,
-    Settled,
+    Delivered,
+    Released,
     Refunded,
 }
 
@@ -32,7 +35,9 @@ pub struct Intent {
     pub token: Address,
     pub amount: i128,
     pub job_hash: BytesN<32>,
+    pub deliverable_hash: Option<BytesN<32>>,
     pub deadline_ledger: u32,
+    pub review_deadline: u32,
     pub status: Status,
 }
 
@@ -41,7 +46,7 @@ pub struct Intent {
 enum DataKey {
     NextId,
     Intent(u64),
-    Balance(Address, Address),          // (buyer, token)
+    Balance(Address, Address),            // (buyer, token)
     Allowance(Address, Address, Address), // (buyer, agent, token)
 }
 
@@ -78,7 +83,7 @@ impl OrbitPay {
     }
 
     /// Set an agent spending cap for a specific buyer+token. Buyer must authorize.
-    /// This is the delegated budget-cap edge: agents can pay up to `cap` without per-intent buyer auth.
+    /// Delegated budget cap: agent can create intents up to `cap` without per-intent buyer auth.
     pub fn set_allowance(
         env: Env,
         buyer: Address,
@@ -97,7 +102,7 @@ impl OrbitPay {
         Ok(())
     }
 
-    /// Buyer creates a payment intent directly from their deposited balance.
+    /// Buyer creates a job-bound payment intent from deposited balance.
     /// `job_hash` binds payment to a specific request/deliverable (e.g. SHA-256 of request payload).
     pub fn create_intent(
         env: Env,
@@ -112,8 +117,7 @@ impl OrbitPay {
         create_intent_internal(&env, buyer, provider, token, amount, job_hash, deadline_ledger)
     }
 
-    /// Agent creates a payment intent on behalf of buyer, consuming delegated allowance.
-    /// Agent must authorize; buyer's pre-deposited balance and allowance cap are enforced.
+    /// Agent creates a job-bound intent on behalf of buyer, consuming delegated allowance.
     pub fn create_intent_as_agent(
         env: Env,
         agent: Address,
@@ -139,27 +143,64 @@ impl OrbitPay {
         Ok(id)
     }
 
-    /// Provider settles an open intent and receives locked funds.
-    pub fn settle(env: Env, id: u64) -> Result<(), OrbitPayError> {
+    /// Provider submits delivery proof for an open intent before deadline.
+    /// Starts the review window; buyer may release, or provider may claim after window.
+    pub fn submit_delivery(
+        env: Env,
+        id: u64,
+        deliverable_hash: BytesN<32>,
+        review_window_ledgers: u32,
+    ) -> Result<(), OrbitPayError> {
         let mut intent = load_intent(&env, id)?;
-        ensure_open(&intent)?;
+        if intent.status != Status::Open {
+            return Err(OrbitPayError::NotOpen);
+        }
         if env.ledger().sequence() > intent.deadline_ledger {
             return Err(OrbitPayError::DeadlinePassed);
         }
         intent.provider.require_auth();
 
-        intent.status = Status::Settled;
+        intent.deliverable_hash = Some(deliverable_hash.clone());
+        intent.review_deadline = env.ledger().sequence() + review_window_ledgers;
+        intent.status = Status::Delivered;
         env.storage().persistent().set(&DataKey::Intent(id), &intent);
-        let client = token::Client::new(&env, &intent.token);
-        client.transfer(&env.current_contract_address(), &intent.provider, &intent.amount);
-        env.events().publish(("orbitpay", "settled"), (id, intent.provider.clone(), intent.amount));
+        env.events().publish(("orbitpay", "delivered"), (id, intent.provider.clone(), deliverable_hash));
         Ok(())
     }
 
-    /// Buyer refunds an open intent after deadline back to their OrbitPay balance.
+    /// Buyer releases a delivered intent to the provider.
+    pub fn release(env: Env, id: u64) -> Result<(), OrbitPayError> {
+        let mut intent = load_intent(&env, id)?;
+        if intent.status != Status::Delivered {
+            return Err(OrbitPayError::NotDelivered);
+        }
+        intent.buyer.require_auth();
+        pay_provider(&env, &mut intent, id)?;
+        env.events().publish(("orbitpay", "released"), (id, intent.buyer.clone(), intent.provider.clone()));
+        Ok(())
+    }
+
+    /// Provider claims a delivered intent after the review window (anti-ghosting).
+    pub fn claim(env: Env, id: u64) -> Result<(), OrbitPayError> {
+        let mut intent = load_intent(&env, id)?;
+        if intent.status != Status::Delivered {
+            return Err(OrbitPayError::NotDelivered);
+        }
+        if env.ledger().sequence() <= intent.review_deadline {
+            return Err(OrbitPayError::ReviewNotPassed);
+        }
+        intent.provider.require_auth();
+        pay_provider(&env, &mut intent, id)?;
+        env.events().publish(("orbitpay", "claimed"), (id, intent.provider.clone(), intent.amount));
+        Ok(())
+    }
+
+    /// Buyer refunds an open intent after the delivery deadline (no delivery).
     pub fn refund(env: Env, id: u64) -> Result<(), OrbitPayError> {
         let mut intent = load_intent(&env, id)?;
-        ensure_open(&intent)?;
+        if intent.status != Status::Open {
+            return Err(OrbitPayError::NotOpen);
+        }
         if env.ledger().sequence() <= intent.deadline_ledger {
             return Err(OrbitPayError::DeadlineNotPassed);
         }
@@ -184,6 +225,14 @@ impl OrbitPay {
     pub fn get_allowance(env: Env, buyer: Address, agent: Address, token: Address) -> i128 {
         get_allowance_internal(&env, &buyer, &agent, &token)
     }
+}
+
+fn pay_provider(env: &Env, intent: &mut Intent, id: u64) -> Result<(), OrbitPayError> {
+    intent.status = Status::Released;
+    env.storage().persistent().set(&DataKey::Intent(id), intent);
+    let client = token::Client::new(env, &intent.token);
+    client.transfer(&env.current_contract_address(), &intent.provider, &intent.amount);
+    Ok(())
 }
 
 fn create_intent_internal(
@@ -214,7 +263,9 @@ fn create_intent_internal(
         token: token.clone(),
         amount,
         job_hash,
+        deliverable_hash: None,
         deadline_ledger,
+        review_deadline: 0,
         status: Status::Open,
     };
     env.storage().persistent().set(&DataKey::Intent(id), &intent);
@@ -227,13 +278,6 @@ fn load_intent(env: &Env, id: u64) -> Result<Intent, OrbitPayError> {
         .persistent()
         .get(&DataKey::Intent(id))
         .ok_or(OrbitPayError::NotFound)
-}
-
-fn ensure_open(intent: &Intent) -> Result<(), OrbitPayError> {
-    if intent.status != Status::Open {
-        return Err(OrbitPayError::NotOpen);
-    }
-    Ok(())
 }
 
 fn require_positive(amount: i128) -> Result<(), OrbitPayError> {
