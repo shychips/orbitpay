@@ -10,7 +10,7 @@ OrbitPay lets a buyer (human or AI agent) lock funds for a specific job/request,
 - **Delegated agent budget caps (edge):** a buyer can deposit funds and set a per-agent allowance (`set_allowance`); the agent then creates intents via `create_intent_as_agent` and can only spend up to that cap, without per-intent buyer auth. This maps to 2026 smart-account/agent delegation patterns.
 - **Any SEP-41 token:** works with any Stellar token contract (USDC, stablecoins, etc.).
 
-## Status (honest)
+## Status
 - [x] Soroban contract implemented (`contracts/orbitpay/src/lib.rs`)
 - [x] Unit tests passing (6/6): happy path, agent allowance spend, allowance cap, refund-after-deadline, double-settle guard, early-refund guard
 - [ ] Testnet deployment + demo tx hashes (fill in below when deployed)
@@ -75,7 +75,7 @@ Buyer --deposit--> [OrbitPay contract] <--holds token-->
   Buyer --refund(id)--> reclaims to balance (after deadline) --> withdraw
 ```
 
-## Security / honesty notes
+## Security
 - Funds are held by the contract; settlement/refund are mutually exclusive and single-use (`NotOpen` guard).
 - Deadlines use ledger sequence numbers.
 - `job_hash` is an off-chain agreement anchor (not verified on-chain) — the contract enforces payment safety, not deliverable correctness.
